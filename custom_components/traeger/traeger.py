@@ -343,9 +343,31 @@ class Traeger:  #pylint: disable=too-many-public-methods,too-many-instance-attri
                     return json.loads(data)
 
                 if method == "post_raw":
-                    await self.request.post(url, headers=headers, json=data)
+                    # The caller does not want the body, but aiohttp only
+                    # returns the connection to the pool once the body has been
+                    # consumed. Discarding the ClientResponse without reading it
+                    # leaks the connection until the garbage collector reaps it,
+                    # and Home Assistant reports every one as
+                    # "Error doing job: Unclosed connection". Every grill command
+                    # goes through this branch -- state refresh, setpoint, probe,
+                    # timer, shutdown -- so the leak is continuous, not occasional.
+                    response = await self.request.post(url,
+                                                       headers=headers,
+                                                       json=data)
+                    try:
+                        await response.read()
+                        # A failed command used to be completely silent: nothing
+                        # was read, so nothing could be checked, and the grill
+                        # simply did not do the thing.
+                        if response.status >= 400:
+                            _LOGGER.error(
+                                "Command POST to %s returned HTTP %s", url,
+                                response.status)
+                    finally:
+                        response.release()
+                    return {}
 
-                elif method == "post":
+                if method == "post":
                     response = await self.request.post(url,
                                                        headers=headers,
                                                        json=data)

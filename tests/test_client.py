@@ -246,3 +246,86 @@ async def test_client_missing_sts(
     await asyncio.sleep(0.1)
     traeger_client.mqtt_client.disconnect()
     await asyncio.sleep(0.1)
+
+
+class _RecordingResponse:
+    """A ClientResponse stand-in that records how it was disposed of.
+
+    aioresponses cannot express this test: it hands back a mock whose body is
+    already buffered, so a branch that never reads and never releases looks
+    identical to one that does. The leak is precisely a disposal bug, so the
+    disposal has to be observed directly.
+    """
+
+    def __init__(self, status: int = 200) -> None:
+        self.status = status
+        self.read_called = False
+        self.release_called = False
+
+    async def read(self) -> bytes:
+        """Record that the body was consumed."""
+        self.read_called = True
+        return b"{}"
+
+    def release(self) -> None:
+        """Record that the connection was returned to the pool."""
+        self.release_called = True
+
+
+class _RecordingSession:
+    """Minimal aiohttp session stand-in returning a recording response."""
+
+    def __init__(self, status: int = 200) -> None:
+        self.response = _RecordingResponse(status)
+        self.posted_json = None
+
+    async def post(self, url, headers=None, json=None):  # pylint: disable=redefined-outer-name,unused-argument
+        """Record the call and hand back the recording response."""
+        self.posted_json = json
+        return self.response
+
+
+async def test_post_raw_releases_the_connection(
+    traeger_client: TraegerTestClient,
+) -> None:
+    """post_raw must consume and release the response.
+
+    Regression test for the connection leak: the branch used to await the POST
+    and discard the ClientResponse, so aiohttp never returned the connection to
+    the pool and Home Assistant logged "Unclosed connection" for every grill
+    command. Every command goes through this path, so the leak was continuous.
+    """
+    session = _RecordingSession()
+    traeger_client.request = session
+
+    await traeger_client.api_wrapper("post_raw",
+                                     "https://example.invalid/things/x/commands",
+                                     data={"command": "90"},
+                                     headers={"authorization": "token"})
+
+    assert session.response.read_called, "response body was never consumed"
+    assert session.response.release_called, "connection was never released"
+    assert session.posted_json == {"command": "90"}
+
+
+async def test_post_raw_reports_a_failed_command(
+    traeger_client: TraegerTestClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A rejected command must not fail silently.
+
+    Because the old branch never read the response it could not check the
+    status either, so a command the API rejected looked exactly like one that
+    worked -- the grill simply did not do the thing.
+    """
+    session = _RecordingSession(status=403)
+    traeger_client.request = session
+
+    with caplog.at_level(logging.ERROR):
+        await traeger_client.api_wrapper("post_raw",
+                                         "https://example.invalid/things/x/commands",
+                                         data={"command": "90"},
+                                         headers={"authorization": "token"})
+
+    assert "HTTP 403" in caplog.text
+    assert session.response.release_called, "connection was never released"
